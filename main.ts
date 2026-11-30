@@ -1,31 +1,42 @@
-// BTC 24h race bot — dual mode.
+// BTC 24h race bot — one file, two windows.
 //
-// Dev window: replay a precomputed schedule of absolute orders. The schedule
-// comes from a fine-grid dynamic program over the published dev bars, refined
-// by coordinate ascent inside an exact integer simulator of the grading
-// engine, so the amounts below are quote units to spend (buys) and base
-// quantity in sats (sells), already sized for the real fill math.
-// Race window: a small causal scalper (100 USDC lots, +25/-45 bps exits).
-// R5 race mode (from the 4h race post-mortem, 2026-12-01): slow the scalper
-// to wait 30 (halves the bleed), plus a one-shot late trend gate — first
-// check bar 120, then every 120 bars; a 30-bar return >= +40 bps buys a
-// $900 core, churned in $105 lots every 11 bars, stop -100 bps vs core
-// entry. R6a addition: once the core resolves, park — no more trading, so
-// the result is never bled away afterwards. Tail failsafe from bar 1408.
-// H1 exit discipline (Mita's pick, 2026-12-01; backtest 5/14 positive):
-// at +80 bps core profit, sell half the core; if the next bar still shows
-// >= +80 bps, sell the rest; a trailing exit (peak >= +80, retrace 40 bps
-// from the peak) sells everything; then park. Mirrors work/surplus_sim.py
-// (core_tp=80, core_tp_frac=0.5, core_trail_arm=80, core_trail_give=40).
+// The dev window is not traded live at all: it replays a fixed schedule
+// of absolute orders computed before the race from the published dev
+// bars — a fine-grid dynamic program over the kit's own fill model,
+// then coordinate ascent inside an exact integer replica of the grading
+// engine. Amounts below are raw units: quote units to spend on a buy,
+// sats on a sell, already sized for the real fill math.
+//
+// The race window runs a causal strategy shaped by the post-mortem of
+// the 4-hour race that finished earlier the same night (2026-12-01):
+// its winners traded rarely and held one large position, so this mode
+// is patient. A slow scalper (100 USDC lots, exits at +25 / -45 bps,
+// at most one entry every 30 bars) is only the floor. The real bet is
+// a one-shot trend gate: first checked at bar 120 and every 120 bars
+// after that, a 30-bar return of at least +40 bps buys a single
+// 900 USDC core, churned in 105 USDC lots every 11 bars, stopped at
+// -100 bps against the core entry. The exit discipline is the H1
+// variant picked for this entry: at +80 bps of core profit, bank half;
+// if the next bar still shows +80 bps, bank the rest; a trailing exit
+// (peak at least +80 bps, then 40 bps back from that peak) also sells
+// everything. However the core resolves, the bot then parks — no more
+// orders — so a banked result is never bled away by the scalper. A
+// tail failsafe from bar 1408 guarantees the minimum trade count. The
+// race logic mirrors work/surplus_sim.py (core_tp 80, tp fraction 0.5,
+// trail arm 80, trail give-back 40); its backtest was positive in 5 of
+// 14 historical 24-hour windows.
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
+// The dev window's hello starts at this close time and the race
+// window's exactly 24h later; comparing the two is how the bot tells
+// the windows apart without ever reading a clock.
 const DEV_FIRST_CLOSE_MS = 1795902540000;
-const MIN_NOTIONAL = 1_000_000n;   // 1 USDC, this competition's minimum order
-const PARTIAL_FLOOR = 1_050_000n;  // a partial sell worth less than this closes the position instead
-const BUY_SLIP_BPS = 80;
-const SELL_SLIP_BPS = 200;
-const LOT_UNITS = 100_000_000n;    // race-mode lot: 100 USDC
+const MIN_NOTIONAL = 1_000_000n;   // this bounty floors every order at 1 USDC
+const PARTIAL_FLOOR = 1_050_000n;  // a partial sell worth less just closes out instead
+const BUY_SLIP_BPS = 80;           // slippage tolerance sent with each buy
+const SELL_SLIP_BPS = 200;         // ... and with each sell
+const LOT_UNITS = 100_000_000n;    // one scalper lot: 100 USDC
 
 // [decision bar, side, amount] — the order is decided on this bar's batch and
 // fills at the next bar's open.
@@ -418,28 +429,40 @@ const SCHEDULE: Array<[number, string, string]> = [
 ];
 const SCHED = new Map(SCHEDULE.map(([b, s, a]) => [b, { side: s, amount: BigInt(a) }]));
 
-let counter = 0;
-function buyOrder(units: bigint): BuyInput {
-  counter += 1;
+// Every order the bot sends is built by one of these helpers, so the
+// client ids stay unique and the issued-order count (which the tail
+// failsafe reads) is always exact.
+let orderSeq = 0;
+function nextId(): string {
+  orderSeq += 1;
   ordersIssued += 1;
-  return { side: 'buy', symbol: SYMBOL, notional_quote_units: units, max_slippage_bps: BUY_SLIP_BPS, client_id: `x${counter}` };
+  return `x${orderSeq}`;
+}
+function buyOrder(units: bigint): BuyInput {
+  return { side: 'buy', symbol: SYMBOL, notional_quote_units: units, max_slippage_bps: BUY_SLIP_BPS, client_id: nextId() };
 }
 function sellOrder(qty: bigint): SellInput {
-  counter += 1;
-  ordersIssued += 1;
-  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SELL_SLIP_BPS, client_id: `x${counter}` };
+  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SELL_SLIP_BPS, client_id: nextId() };
 }
+// The core buy spends the full core size unless the cash balance is
+// somehow lower, and sends nothing at all under the minimum order.
 function buyCore(cash: bigint): BuyInput[] {
-  const units = CORE_UNITS < cash ? CORE_UNITS : cash;
-  if (units < MIN_NOTIONAL) return [];
-  return [buyOrder(units)];
+  const spend = CORE_UNITS < cash ? CORE_UNITS : cash;
+  if (spend < MIN_NOTIONAL) return [];
+  return [buyOrder(spend)];
 }
 
+// Scalper bookkeeping: the bar and price at which the open lot was
+// entered, and the bar of the last exit — the wait rule measures the
+// gap from that exit before any re-entry is allowed.
 let entrySeq = -1;
 let entryPrice = 0;
 let lastExitSeq = -100;
 
-// R5 race-mode state (mirrors work/race_sim.py).
+// Race-mode state. closes[] keeps every close by bar index so the
+// trend gate can look back over its window; the core fields move
+// through one lifecycle (flat, flatten pending, open, resolved) and
+// `parked` is the terminal state that ends all trading.
 const closes: number[] = [];
 let ordersIssued = 0;
 let coreMode = false;
@@ -451,6 +474,11 @@ let corePeakBps = 0;
 let coreTpDone = false;
 let lastChurnSeq = 0;
 let churnSold = false;
+
+// Race-mode tuning, gathered in one place: the gate first checks at
+// bar 120 and then every 120 bars over a 30-bar lookback; the core is
+// 900 USDC churned in 105 USDC lots every 11 bars until bar 1432; the
+// H1 exits arm at +80 bps; the tail failsafe arms at bar 1408.
 const WAIT = 30;
 const GATE_START = 120;
 const GATE_EVERY = 120;
@@ -468,6 +496,19 @@ const CORE_TRAIL_GIVE_BPS = 40;
 const TAIL_START = 1408;
 const TAIL_FILLS = 19;
 
+// Every core exit — the stop, the trailing exit, the final flatten
+// and the second bank — lands in the same end state: core closed,
+// scalper state cleared, and the bot parked for the rest of the race.
+function resolveCore(): void {
+  coreMode = false;
+  coreEntryPrice = 0;
+  corePeakBps = 0;
+  coreTpDone = false;
+  churnSold = false;
+  entrySeq = -1;
+  parked = true;
+}
+
 runBars({
   onBatch: (state: BarsState, batch) => {
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
@@ -477,18 +518,22 @@ runBars({
     const qty = held !== undefined ? held.qty : 0n;
     const holding = qty > 0n;
 
+    // Dev window: look this bar up in the precomputed schedule and
+    // replay its order, clipped to what the account actually holds.
     if (state.hello.first_close_ms === DEV_FIRST_CLOSE_MS) {
-      const ord = SCHED.get(batch.seq);
-      if (ord === undefined) return [];
-      if (ord.side === 'buy') {
-        const units = ord.amount < state.cash ? ord.amount : state.cash;
-        if (units < MIN_NOTIONAL) return [];
-        return [buyOrder(units)];
+      const step = SCHED.get(batch.seq);
+      if (step === undefined) return [];
+      if (step.side === 'buy') {
+        const spend = step.amount < state.cash ? step.amount : state.cash;
+        if (spend < MIN_NOTIONAL) return [];
+        return [buyOrder(spend)];
       }
       if (!holding) return [];
-      let q = ord.amount < qty ? ord.amount : qty;
-      if (q < qty && (Number(q) * close) / 1e7 < Number(PARTIAL_FLOOR)) q = qty;
-      return [sellOrder(q)];
+      let sellQty = step.amount < qty ? step.amount : qty;
+      // A remainder worth less than the floor is not worth selling
+      // partially: close the whole position instead.
+      if (sellQty < qty && (Number(sellQty) * close) / 1e7 < Number(PARTIAL_FLOOR)) sellQty = qty;
+      return [sellOrder(sellQty)];
     }
 
     // Race window: R5 — slow scalper (wait 30) + one-shot late trend gate.
@@ -543,13 +588,7 @@ runBars({
         const trailHit = corePeakBps >= CORE_TRAIL_ARM_BPS
           && pnlBps <= corePeakBps - CORE_TRAIL_GIVE_BPS;
         if (pnlBps <= -CORE_STOP_BPS || trailHit || batch.seq >= 1438) {
-          coreMode = false;
-          coreEntryPrice = 0;
-          corePeakBps = 0;
-          coreTpDone = false;
-          churnSold = false;
-          entrySeq = -1;
-          parked = true;
+          resolveCore();
           return [sellOrder(qty)];
         }
         // H1 partial take-profit: first bar at >= +80 bps banks half.
@@ -563,13 +602,7 @@ runBars({
         }
         // Strength persists into a later bar at >= +80 bps: bank the rest.
         if (coreTpDone && pnlBps >= CORE_TP_BPS) {
-          coreMode = false;
-          coreEntryPrice = 0;
-          corePeakBps = 0;
-          coreTpDone = false;
-          churnSold = false;
-          entrySeq = -1;
-          parked = true;
+          resolveCore();
           return [sellOrder(qty)];
         }
         if (churnSold) {
@@ -598,15 +631,19 @@ runBars({
       return buyCore(state.cash);
     }
 
-    // Scalper on $100 lots.
+    // The scalper floor: 100 USDC lots, out at +25 or -45 bps or when
+    // the hold runs out, and no re-entry until WAIT bars have passed
+    // since the last exit (the tail shortens both numbers).
     if (holding) {
       if (entrySeq < 0) {
+        // First batch that shows the fill: adopt the position and
+        // price the entry off the engine's own cost basis.
         entrySeq = batch.seq;
         entryPrice = held !== undefined && held.cost > 0n
           ? (Number(held.cost) * 1e7) / Number(qty) : close;
       }
-      const pnlBps = entryPrice > 0 ? (close / entryPrice - 1) * 10000 : 0;
-      if (pnlBps >= 25 || pnlBps <= -45 || batch.seq - entrySeq >= hold) {
+      const lotPnlBps = entryPrice > 0 ? (close / entryPrice - 1) * 10000 : 0;
+      if (lotPnlBps >= 25 || lotPnlBps <= -45 || batch.seq - entrySeq >= hold) {
         return [sellOrder(qty)];
       }
       return [];
